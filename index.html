@@ -400,8 +400,44 @@ function FirebaseBackend(){
   async function commit(ops){for(let i=0;i<ops.length;i+=450){const b=fs.batch();const part=ops.slice(i,i+450);part.forEach(([kind,ref,data])=>kind==="set"?b.set(ref,data):kind==="update"?b.update(ref,data):b.delete(ref));await b.commit();part.forEach(o=>local(...o))}}
   return{mode:"firebase",
     isLink(){try{return auth.isSignInWithEmailLink(location.href)}catch(e){return false}},
-    async session(){const u=await new Promise(r=>{const un=auth.onAuthStateChanged(x=>{un();r(x)})});if(!u||!u.email)return null;
-      if(me&&me.email===u.email.toLowerCase())return me;me={email:u.email.toLowerCase(),name:u.displayName||""};await boot();LIVE_OK=true;return me},
+    async session(){const u=await new Promise(r=>{const un=auth.onAuthStateChanged(x=>{un();r(x)})});if(!u)return null;
+      if(me&&me.uid===u.uid)return me;
+      let m=null;
+      if(u.email){const em=u.email.toLowerCase();let must=false;
+        if(!u.emailVerified){const d=await fs.collection("logins").doc(em).get().catch(()=>null);
+          if(!d||!d.exists||d.data().uid!==u.uid){await auth.signOut();throw new Error("This email doesn't have a SiteLine login yet, or its login was reset. Ask your Admin to create one.")}
+          must=!!d.data().must_change}
+        m={email:em,name:u.displayName||"",mustChange:must}}
+      else if(u.phoneNumber){const d=await fs.collection("phones").doc(u.phoneNumber).get().catch(()=>null);
+        if(!d||!d.exists){const ph=u.phoneNumber;await auth.signOut();throw new Error(`The mobile number ${ph} isn't linked to anyone in SiteLine yet. Ask your Admin to link it.`)}
+        m={email:String(d.data().email).toLowerCase(),name:u.displayName||d.data().name||"",phone:u.phoneNumber}}
+      if(!m){await auth.signOut();return null}
+      me={...m,uid:u.uid};await boot();LIVE_OK=true;return me},
+    async passwordSignIn(email,pw){try{await auth.signInWithEmailAndPassword(email,pw)}catch(e){const c=e&&e.code||"";
+      if(/wrong-password|invalid-credential|user-not-found|invalid-login/.test(c))throw new Error("That email and password don't match. Check both, or ask your Admin to reset your login.");
+      if(/too-many-requests/.test(c))throw new Error("Too many tries. Wait a few minutes, or ask your Admin to reset your login.");throw e}},
+    async changePassword(pw){await auth.currentUser.updatePassword(pw);await fs.collection("logins").doc(me.email).update({must_change:false,changed_at:now()});me.mustChange=false},
+    async sendSms(phone,btn){if(this._rv){try{this._rv.clear()}catch(e){}}this._rv=new firebase.auth.RecaptchaVerifier(btn,{size:"invisible"});
+      try{this._conf=await auth.signInWithPhoneNumber(phone,this._rv)}catch(e){const c=e&&e.code||"";
+        if(/invalid-phone/.test(c))throw new Error("That mobile number doesn't look right. Use 10 digits, e.g. 98200 11223.");
+        if(/too-many-requests|quota/.test(c))throw new Error("Too many codes sent. Try again later, or sign in with email and password.");
+        if(/operation-not-allowed/.test(c))throw new Error("Mobile sign-in isn't switched on yet. Use email and password.");throw e}},
+    async verifySms(code){if(!this._conf)throw new Error("Ask for a new code.");try{await this._conf.confirm(code)}catch(e){if(/invalid-verification-code/.test(e&&e.code||""))throw new Error("That code isn't right. Check the SMS and try again.");if(/code-expired/.test(e&&e.code||""))throw new Error("That code has expired. Ask for a new one.");throw e}},
+    async signinStatus(){const r={};const add=(e,k,v)=>{(r[e]=r[e]||{pw:false,phones:[]});if(k==="pw")r[e].pw=v;else r[e].phones.push(v)};
+      const [ls,ps]=await Promise.all([fs.collection("logins").get(),fs.collection("phones").get()]);
+      ls.forEach(d=>add(d.id,"pw",d.data().must_change?"temp":"set"));ps.forEach(d=>add(String(d.data().email).toLowerCase(),"ph",d.id));return r},
+    async createLogin(email,name,pw){email=email.trim().toLowerCase();
+      const sec=firebase.apps.find(a=>a.name==="creator")||firebase.initializeApp(CFG.firebase,"creator"),sa=sec.auth();
+      try{let cred;try{cred=await sa.createUserWithEmailAndPassword(email,pw)}catch(e){const c=e&&e.code||"";
+          if(/email-already-in-use/.test(c))throw new Error(`${email} already has a sign-in. If they use Google with this email, they don't need a password. To reset a forgotten password: open Firebase console → Authentication → Users, delete ${email}, then click Create login again.`);
+          if(/weak-password/.test(c))throw new Error("The password must be at least 6 characters.");
+          if(/invalid-email/.test(c))throw new Error("That email address doesn't look right.");throw e}
+        if(name)await cred.user.updateProfile({displayName:name}).catch(()=>{});
+        const ref=fs.collection("logins").doc(email);const old=await ref.get().catch(()=>null);if(old&&old.exists)await ref.delete();
+        await ref.set({email,uid:cred.user.uid,must_change:true,created_by:me.email,created_at:now()})}
+      finally{await sa.signOut().catch(()=>{})}},
+    async linkPhone(phone,email,name){await fs.collection("phones").doc(phone).set({email:email.toLowerCase(),name:name||"",created_by:me.email,created_at:now()})},
+    async unlinkPhone(phone){await fs.collection("phones").doc(phone).delete()},
     async sendCode(email){await auth.sendSignInLinkToEmail(email,{url:location.origin+location.pathname,handleCodeInApp:true});try{localStorage.setItem("siteline-signin-email",email)}catch(e){}},
     async finishLink(email){await auth.signInWithEmailLink(email,location.href);try{localStorage.removeItem("siteline-signin-email")}catch(e){}history.replaceState(null,"",location.pathname)},
     async google(){const p=new firebase.auth.GoogleAuthProvider();p.setCustomParameters({prompt:"select_account"});try{await auth.signInWithPopup(p)}catch(e){if(/popup/i.test(e.code||""))await auth.signInWithRedirect(p);else throw e}},
@@ -772,13 +808,14 @@ function viewAdmin(){const ppl=adminPeople(),q=(UI.aq||"").toLowerCase(),projs=S
    <div class="f full"><span style="font-size:12px;font-weight:600;color:var(--muted)">Add to projects</span><div class="chk">${projs.map(p=>`<label><input type="checkbox" name="aa-proj" value="${p.id}"> ${h(p.name)}</label>`).join("")||'<span class="sub">No projects yet</span>'}</div></div></div>
    <div class="row" style="margin-top:12px"><button class="btn pri">Add person</button><span class="sub">They get an alert on each project, and an invite you can send.</span></div></form>
   <div class="row" style="margin-bottom:10px"><h2 style="margin:0">People</h2><div class="sp"></div><input class="search" id="aq" placeholder="Search people" value="${h(UI.aq||"")}" aria-label="Search people"></div>
-  <div class="panel tscroll"><table class="t"><thead><tr><th>Person</th><th>Admin</th><th>Projects and roles</th><th></th></tr></thead><tbody>
+  <div class="panel tscroll"><table class="t"><thead><tr><th>Person</th><th>Admin</th>${B.mode==="firebase"?"<th>Sign-in</th>":""}<th>Projects and roles</th><th></th></tr></thead><tbody>
   ${list.map(x=>{const free=projs.filter(p=>!x.mem.some(m=>m.project_id===p.id));const me=x.email===S.me.email;
     return`<tr><td style="min-width:200px"><div class="row" style="gap:8px;flex-wrap:nowrap">${avatar(x.email,x.name,1)}<div style="min-width:0"><b>${h(x.name||x.email.split("@")[0])}</b>${isA(x.email)?' <span class="pill in_progress">Admin</span>':""}${me?' <span class="sub">(you)</span>':""}<div class="sub">${h(x.email)}</div><div class="sub">${h([x.company,x.phone].filter(Boolean).join(" · "))}</div></div></div></td>
      <td><input type="checkbox" data-adm="${h(x.email)}" data-name="${h(x.name)}" ${isA(x.email)?"checked":""} ${me?"disabled title='You can't remove yourself as Admin'":""} aria-label="Admin"></td>
+     ${B.mode==="firebase"?`<td style="min-width:130px"><span data-signin="${h(x.email)}" class="sub">${signinLabel(x.email)}</span><div style="margin-top:4px"><button class="btn sm" data-act="signin" data-id="${h(x.email)}">Set up sign-in</button></div></td>`:""}
      <td style="min-width:320px"><div class="list" style="gap:6px">${x.mem.map(m=>{const p=P(m.project_id);return`<div class="row" style="gap:6px;flex-wrap:nowrap"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${h(p?p.name:"(deleted project)")}</span><select data-mrole="${m.id}" aria-label="Role on ${h(p?p.name:"")}">${RK.map(r=>`<option value="${r}" ${m.role===r?"selected":""}>${ROLES[r]}</option>`).join("")}</select><button class="btn sm danger" data-act="del-member" data-id="${m.id}" aria-label="Remove from ${h(p?p.name:"")}">✕</button></div>`}).join("")||'<span class="sub">Not on any project</span>'}
       ${free.length?`<select data-addto="${h(x.email)}" class="search" style="width:auto;max-width:100%"><option value="">+ Add to project…</option>${free.map(p=>`<option value="${p.id}">${h(p.name)}</option>`).join("")}</select>`:""}</div></td>
-     <td><div class="list" style="gap:6px">${B.mode==="folder"&&B.hasPin&&B.hasPin(x.email)&&!me?`<button class="btn sm" data-act="reset-pin" data-id="${h(x.email)}">Reset PIN</button>`:""}${!me?`<button class="btn sm danger" data-act="remove-person" data-id="${h(x.email)}">Remove everywhere</button>`:""}</div></td></tr>`}).join("")||`<tr><td colspan="4" class="muted">No one matches.</td></tr>`}</tbody></table></div>
+     <td><div class="list" style="gap:6px">${B.mode==="folder"&&B.hasPin&&B.hasPin(x.email)&&!me?`<button class="btn sm" data-act="reset-pin" data-id="${h(x.email)}">Reset PIN</button>`:""}${!me?`<button class="btn sm danger" data-act="remove-person" data-id="${h(x.email)}">Remove everywhere</button>`:""}</div></td></tr>`}).join("")||`<tr><td colspan="5" class="muted">No one matches.</td></tr>`}</tbody></table></div>
   <h2 style="margin-top:22px">Projects</h2>
   <div class="panel tscroll"><table class="t"><thead><tr><th>Project</th><th>Head</th><th>Team</th><th>Status</th><th></th></tr></thead><tbody>
   ${projs.map(p=>{const sc=sched(p.id),heads=membersOf(p.id).filter(m=>m.role==="head");return`<tr><td><b>${h(p.name)}</b><div class="sub">${h([p.code,p.location].filter(Boolean).join(" · "))}</div></td>
@@ -794,7 +831,7 @@ async function adminAddPerson(f){const g=id=>f.querySelector("#"+id).value.trim(
       await B.ins("project_members",{project_id:pid,email,name,role:role==="admin"?"head":role,phone:g("aa-phone"),company:g("aa-company"),is_admin:false});
       await logAct(pid,`added ${name} as ${role==="admin"?"Admin":ROLES[role]}`);
       await notify(pid,[email],{kind:"invite",title:`You've been added to ${P(pid).name}`,body:`${myName()} added you as ${role==="admin"?"Admin":ROLES[role]}. Open ${appLink()} and sign in as ${email}.`,link:{pid}})}},`${name} added`);
-  const m=S.members.find(x=>x.email===email);if(m)inviteModal(m)}
+  const m=S.members.find(x=>x.email===email);if(B.mode==="firebase"&&S.admin)signinModal(email);else if(m)inviteModal(m)}
 async function adminRemovePerson(email){const x=adminPeople().find(y=>y.email===email);if(!x)return;
   confirmBox(`Remove <b>${h(x.name||email)}</b> from <b>all ${plural(x.mem.length,"project")}</b>${S.admins.some(a=>a.email===email)?" and as Admin":""}? They lose access straight away. Their past comments and updates stay.`,"Remove everywhere",async()=>{
     await act(async()=>{for(const m of x.mem){await B.del("project_members",m.id);await logAct(m.project_id,`removed ${x.name||email} (${ROLES[m.role]}) from the team`)}
@@ -962,12 +999,12 @@ function viewTeam(p){const mem=membersOf(p.id),cp=canPlan(p.id);
    <td>${cp&&(m.role!=="head"||canHead(p.id))?`<select data-mrole="${m.id}" aria-label="Role">${RK.filter(r=>r!=="head"||canHead(p.id)).map(r=>`<option value="${r}" ${m.role===r?"selected":""}>${ROLES[r]}</option>`).join("")}</select>`:h(ROLES[m.role])}</td>
    <td>${cp?`<input type="checkbox" data-madmin="${m.id}" ${m.is_admin||m.role==="pm"||m.role==="head"?"checked":""} ${m.role==="pm"||m.role==="head"?"disabled title='PMs and Heads can always edit'":""} aria-label="Admin">`:(m.is_admin||m.role==="pm"||m.role==="head"?"Yes":"No")}</td>
    <td>${m.phone?`<a href="tel:${h(m.phone)}">${h(m.phone)}</a>`:""}</td><td>${h(m.company)}</td>
-   <td><div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-act="invite" data-id="${m.id}">Invite</button>${B.mode==="folder"&&S.admin&&B.hasPin(m.email)&&m.email!==S.me.email?`<button class="btn sm" data-act="reset-pin" data-id="${h(m.email)}">Reset PIN</button>`:""}${cp&&m.email!==S.me.email&&(m.role!=="head"||canHead(p.id))?`<button class="btn sm danger" data-act="del-member" data-id="${m.id}">Remove</button>`:""}</div></td></tr>`).join("")}</tbody></table></div>
+   <td><div class="row" style="gap:6px;flex-wrap:nowrap">${B.mode==="firebase"&&S.admin?`<button class="btn sm" data-act="signin" data-id="${h(m.email)}">Sign-in</button>`:`<button class="btn sm" data-act="invite" data-id="${m.id}">Invite</button>`}${B.mode==="folder"&&S.admin&&B.hasPin(m.email)&&m.email!==S.me.email?`<button class="btn sm" data-act="reset-pin" data-id="${h(m.email)}">Reset PIN</button>`:""}${cp&&m.email!==S.me.email&&(m.role!=="head"||canHead(p.id))?`<button class="btn sm danger" data-act="del-member" data-id="${m.id}">Remove</button>`:""}</div></td></tr>`).join("")}</tbody></table></div>
   ${cp?`<form id="memberForm" class="panel" style="padding:14px 16px;margin-top:14px"><h2>Add someone to this project</h2><div class="fgrid">
    <label class="f">Email<input id="m-email" type="email" required placeholder="name@company.com" autocomplete="off"></label><label class="f">Name<input id="m-name" required></label>
    <label class="f">Role<select id="m-role">${RK.filter(r=>r!=="head"||canHead(p.id)).map(r=>`<option value="${r}">${ROLES[r]}</option>`).join("")}${S.admin?`<option value="admin">Admin (sees and does everything)</option>`:""}</select></label><label class="f">Phone<input id="m-phone" type="tel"></label>
    <label class="f">Company<input id="m-company" placeholder="e.g. Shree Interiors"></label><label class="f">&nbsp;<span class="chk"><label><input type="checkbox" id="m-admin"> Can edit the plan and team</label></span></label></div>
-   <div class="row" style="margin-top:12px"><button class="btn pri">Add to project</button><span class="sub">They get an alert (and an email if set up). You can also send them the invite link.</span></div></form>`:`<p class="sub">Only PMs, Heads and project admins can change the team.</p>`}`}
+   <div class="row" style="margin-top:12px"><button class="btn pri">Add to project</button><span class="sub">${B.mode==="firebase"&&!S.admin?"Then ask your Admin to set up their sign-in (password or mobile).":"Next you can set up their sign-in and send the invite."}</span></div></form>`:`<p class="sub">Only PMs, Heads and project admins can change the team.</p>`}`}
 function viewReports(p){const R=[["rep-html","Project report","Status report: progress, schedule with Gantt bars, delays, escalations with photos, do's and don'ts, team. Open in a browser and print to PDF.","HTML"],["rep-tasks","Schedule export","Every task with planned vs forecast dates, slip, status, owner and % complete. Opens in Excel.","CSV"],["rep-esc","Escalation register","All escalations with status, owners, do's, don'ts and replies.","CSV"],["rep-delay","Delay log","Each delay with reason and its effect on the finish date.","CSV"]];
   return`<div class="rep">${R.map(([a,t,d,f])=>`<div class="panel"><h3>${t}</h3><p>${d}</p><div><button class="btn pri" data-act="${a}">Download ${f}</button></div></div>`).join("")}</div>`}
 
@@ -1146,7 +1183,7 @@ function shareModal(p,e){const to=emailsFor(p.id,e.to_roles),subj=`[${e.severity
   <div class="row"><button class="btn" id="cpy">Copy text</button><a class="btn" href="https://wa.me/?text=${encodeURIComponent(body)}" target="_blank" rel="noopener">WhatsApp</a><div class="sp"></div><button class="btn" data-act="close-modal">Close</button><a class="btn pri" href="mailto:${encodeURIComponent(to.join(","))}?subject=${encodeURIComponent(subj)}&body=${encodeURIComponent(body)}" target="_blank" rel="noopener">Open mail app</a></div>`);
   document.getElementById("cpy").onclick=()=>copyText("Subject: "+subj+"\n\n"+body,document.getElementById("mailbody"))}
 function inviteModal(m){const p=P(m.project_id);const txt=B.mode==="folder"?`Hi ${m.name||""},\n\nYou've been added to "${p.name}" on SiteLine as ${ROLES[m.role]}.\n\n1. Open the SiteLine.html file in Google Chrome or Microsoft Edge on your computer.\n2. Click "Choose SiteLine folder" and pick the shared folder "${B.folderName||"SiteLine"}".\n3. Pick your name: ${m.name||m.email}.\n\nYou'll see only the projects you're on.`
-    :`Hi ${m.name||""},\n\nYou've been added to "${p.name}" on SiteLine as ${ROLES[m.role]}.\n\n1. Open ${appLink()}\n2. Sign in with this email: ${m.email}\n3. Follow the sign-in step it shows.\n\nOn your phone, choose "Add to Home screen" to use it like an app.`;
+    :`Hi ${m.name||""},\n\nYou've been added to "${p.name}" on SiteLine as ${ROLES[m.role]}.\n\n1. Open ${appLink()}\n2. Sign in with this email: ${m.email}\n3. Use the password your Admin sends you (or Mobile OTP if your number is linked).\n\nOn your phone, choose "Add to Home screen" to use it like an app.`;
   modal(`<h2>Invite ${h(m.name||m.email)}</h2><pre class="mail" id="invbody">${h(txt)}</pre><div class="row"><button class="btn" id="icpy">Copy text</button><a class="btn" href="https://wa.me/${(m.phone||"").replace(/\D/g,"").replace(/^(\d{10})$/,"91$1")}?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">WhatsApp</a><div class="sp"></div><button class="btn" data-act="close-modal">Close</button><a class="btn pri" href="mailto:${encodeURIComponent(m.email)}?subject=${encodeURIComponent("You're invited to "+p.name+" on SiteLine")}&body=${encodeURIComponent(txt)}" target="_blank" rel="noopener">Email invite</a></div>`);
   document.getElementById("icpy").onclick=()=>copyText(txt,document.getElementById("invbody"))}
 
@@ -1281,14 +1318,29 @@ function renderLogin(step,email,msg){
   if(B.mode==="firebase"&&step!=="name"){root().innerHTML=`<div class="login"><div class="panel box"><div class="row" style="gap:10px"><svg width="34" height="34" viewBox="0 0 28 28" aria-hidden="true" style="color:var(--accent)"><rect x="2" y="5" width="14" height="5" rx="1" fill="currentColor" opacity=".55"/><rect x="8" y="12" width="16" height="5" rx="1" fill="currentColor"/><rect x="5" y="19" width="10" height="5" rx="1" fill="currentColor" opacity=".75"/></svg><div><h1>SiteLine</h1><div class="sub">${h(CFG.companyName||"Project tracker")}</div></div></div>
    ${step==="sent"?`<p style="margin:0">We emailed a sign-in link to <b>${h(email)}</b>. Open it <b>on this same phone or computer</b>. It can take a minute; check spam too.</p><button type="button" class="btn" data-act="login-back">Use a different email</button>`
    :step==="link"?`<form id="lf" class="list" style="gap:10px"><p style="margin:0">Confirm the email address you asked the sign-in link for.</p><label class="f">Email<input id="l-email" type="email" required value="${h(email||"")}"></label><button class="btn pri" id="l-go">Sign in</button></form>`
-   :`<button type="button" class="btn pri" id="l-google" style="justify-content:center;padding:10px">Continue with Google</button><div class="sub" style="text-align:center">or</div>
-     <form id="lf" class="list" style="gap:10px"><label class="f">Work email<input id="l-email" type="email" required autocomplete="email" value="${h(email||"")}"></label><button class="btn" id="l-go">Email me a sign-in link</button></form>
-     <p class="sub" style="margin:0">You'll only see projects your PM or Head has added you to. Use the same email they added.</p>`}
+   :step==="setpw"?`<form id="pwf" class="list" style="gap:10px"><p style="margin:0">Welcome, <b>${h(email)}</b>. Choose your own password to replace the temporary one.</p><label class="f">New password (at least 8 characters)<input id="np1" type="password" minlength="8" required autocomplete="new-password"></label><label class="f">Type it again<input id="np2" type="password" minlength="8" required autocomplete="new-password"></label><button class="btn pri" id="pw-go">Save password</button></form>`
+   :step==="otp"?`<form id="otf" class="list" style="gap:10px"><p style="margin:0">We sent a 6-digit code by SMS to <b>${h(email)}</b>.</p><label class="f">Code<input id="ot-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required style="font-size:22px;letter-spacing:.3em;font-family:var(--f-mono)"></label><button class="btn pri" id="ot-go">Sign in</button><button type="button" class="btn" data-act="login-phone">Use a different number</button></form>`
+   :`<div class="seg" role="tablist" style="display:flex;gap:6px"><button type="button" class="btn ${step==="phone"?"":"pri"}" data-act="login-back" style="flex:1;justify-content:center">Email &amp; password</button><button type="button" class="btn ${step==="phone"?"pri":""}" data-act="login-phone" style="flex:1;justify-content:center">Mobile OTP</button></div>
+     ${step==="phone"?`<form id="phf" class="list" style="gap:10px"><label class="f">Mobile number<input id="ph-num" type="tel" inputmode="tel" required autocomplete="tel" placeholder="98200 11223" value="${h(email||"")}"></label><button class="btn pri" id="ph-go">Send me a code</button><p class="sub" style="margin:0">Works only if your Admin linked this number to you.</p></form>`
+     :`<form id="lf" class="list" style="gap:10px"><label class="f">Work email<input id="l-email" type="email" required autocomplete="username" value="${h(email||"")}"></label><label class="f">Password<input id="l-pw" type="password" required autocomplete="current-password"></label><button class="btn pri" id="l-go">Sign in</button><p class="sub" style="margin:0">Forgot your password? Ask your Admin to reset your login.</p></form>`}
+     <div class="sub" style="text-align:center">or</div><button type="button" class="btn" id="l-google" style="justify-content:center">Continue with Google</button>
+     <p class="sub" style="margin:0">You'll only see projects you've been added to.</p>`}
    ${msg?`<div class="note" style="color:var(--red)">${h(msg)}</div>`:""}</div></div>`;
     const gb=document.getElementById("l-google");if(gb)gb.onclick=async()=>{gb.disabled=true;try{await B.google();await start()}catch(e){renderLogin("",email,e&&e.message||"Google sign-in didn't complete.")}};
-    const f=document.getElementById("lf");if(f){setTimeout(()=>{const i=f.querySelector("input");if(i)i.focus()},30);
-      f.onsubmit=async ev=>{ev.preventDefault();const em=document.getElementById("l-email").value.trim().toLowerCase();const btn=document.getElementById("l-go");btn.disabled=true;btn.textContent="Please wait…";
-        try{if(step==="link"){await B.finishLink(em);await start()}else{await B.sendCode(em);renderLogin("sent",em)}}catch(e){renderLogin(step,em,(e&&e.message)||"That didn't work. Try again.")}}}
+    const busy=b=>{b.disabled=true;b.textContent="Please wait…"};
+    const f=document.getElementById("lf");if(f){setTimeout(()=>{const i=f.querySelector(email&&step!=="link"?"#l-pw":"input");if(i)i.focus()},30);
+      f.onsubmit=async ev=>{ev.preventDefault();const em=document.getElementById("l-email").value.trim().toLowerCase();busy(document.getElementById("l-go"));
+        try{if(step==="link"){await B.finishLink(em);await start()}else{await B.passwordSignIn(em,document.getElementById("l-pw").value);await start()}}catch(e){renderLogin(step==="link"?"link":"",em,(e&&e.message)||"That didn't work. Try again.")}}}
+    const pf=document.getElementById("phf");if(pf){setTimeout(()=>document.getElementById("ph-num").focus(),30);
+      pf.onsubmit=async ev=>{ev.preventDefault();const raw=document.getElementById("ph-num").value,ph=normPhone(raw);const b=document.getElementById("ph-go");
+        if(!ph){renderLogin("phone",raw,"Enter a 10-digit mobile number.");return}busy(b);
+        try{await B.sendSms(ph,b);renderLogin("otp",ph)}catch(e){renderLogin("phone",raw,(e&&e.message)||"Couldn't send the code. Try again.")}}}
+    const of=document.getElementById("otf");if(of){setTimeout(()=>document.getElementById("ot-code").focus(),30);
+      of.onsubmit=async ev=>{ev.preventDefault();busy(document.getElementById("ot-go"));try{await B.verifySms(document.getElementById("ot-code").value.trim());await start()}catch(e){renderLogin("otp",email,(e&&e.message)||"That didn't work. Try again.")}}}
+    const wf=document.getElementById("pwf");if(wf){setTimeout(()=>document.getElementById("np1").focus(),30);
+      wf.onsubmit=async ev=>{ev.preventDefault();const a=document.getElementById("np1").value,b2=document.getElementById("np2").value;
+        if(a!==b2){renderLogin("setpw",email,"The two passwords don't match.");return}busy(document.getElementById("pw-go"));
+        try{await B.changePassword(a);await start()}catch(e){const msg=/requires-recent-login/.test(e&&e.code||"")?"Please sign in again, then set your password.":(e&&e.message)||"Couldn't save the password.";if(/requires-recent-login/.test(e&&e.code||"")){await B.signOut();renderLogin("",email,msg)}else renderLogin("setpw",email,msg)}}}
     return}
   root().innerHTML=`<div class="login"><form class="panel box" id="lf"><div class="row" style="gap:10px"><svg width="34" height="34" viewBox="0 0 28 28" aria-hidden="true" style="color:var(--accent)"><rect x="2" y="5" width="14" height="5" rx="1" fill="currentColor" opacity=".55"/><rect x="8" y="12" width="16" height="5" rx="1" fill="currentColor"/><rect x="5" y="19" width="10" height="5" rx="1" fill="currentColor" opacity=".75"/></svg><div><h1>SiteLine</h1><div class="sub">${h(CFG.companyName||"Project tracker")}</div></div></div>
    ${step==="code"?`<p style="margin:0">We emailed a 6-digit code to <b>${h(email)}</b>. It can take a minute; check spam too.</p><label class="f">Code<input id="l-code" inputmode="numeric" autocomplete="one-time-code" maxlength="10" required style="font-size:22px;letter-spacing:.3em;font-family:var(--f-mono)"></label><button class="btn pri" id="l-go">Sign in</button><button type="button" class="btn" data-act="login-back">Use a different email</button>`
@@ -1342,6 +1394,8 @@ document.addEventListener("click",async ev=>{
     case"view-media":lightbox(id);return;
     case"del-media":confirmBox("Delete this file for everyone?","Delete",async()=>{const m=ex(UI.pid).media.find(x=>x.id===id);await act(async()=>{await B.rmFiles([m.path]);await B.del("media",id)},"File deleted")},true);return;
     case"invite":inviteModal(S.members.find(m=>m.id===id));return;
+    case"login-phone":renderLogin("phone");return;
+    case"signin":signinModal(id);return;
     case"reset-pin":confirmBox(`Remove the PIN for <b>${h(id)}</b>? They can set a new one in Settings after opening SiteLine.`,"Reset PIN",async()=>{await act(()=>B.resetPin(id),"PIN removed")});return;
     case"del-member":{const m=S.members.find(x=>x.id===id),mp=P(m.project_id);confirmBox(`Remove <b>${h(m.name||m.email)}</b> (${h(ROLES[m.role])}) from ${h(mp?mp.name:"this project")}? They will lose access straight away.`,"Remove",async()=>{await act(async()=>{await B.del("project_members",id);await logAct(m.project_id,`removed ${m.name||m.email} (${ROLES[m.role]}) from the team`)},"Removed")},true);return}
     case"del-admin":confirmBox(`Remove <b>${h(id)}</b> as Admin? They keep access to the projects they're a member of.`,"Remove",async()=>{await act(()=>B.delBy("app_admins","email",id))},true);return;
@@ -1380,7 +1434,7 @@ document.addEventListener("submit",async e=>{
     const row={project_id:pid,email,name:g("m-name"),role:asAdmin?"head":g("m-role"),phone:g("m-phone"),company:g("m-company"),is_admin:asAdmin||document.getElementById("m-admin").checked};
     const ok=await act(async()=>{if(asAdmin&&!S.admins.some(a=>a.email===email))await B.ins("app_admins",B.mode==="live"?{email}:{email,name:row.name});await B.ins("project_members",row);await logAct(pid,`added ${row.name} as ${ROLES[row.role]}`);
       await notify(pid,[email],{kind:"invite",title:`You've been added to ${P(pid).name}`,body:`${myName()} added you as ${ROLES[row.role]}. Sign in at ${appLink()} with ${email}.`,link:{pid}});return true},row.name+" added");
-    if(ok){const m=S.members.find(x=>x.project_id===pid&&x.email===email);if(m)inviteModal(m)}}
+    if(ok){const m=S.members.find(x=>x.project_id===pid&&x.email===email);if(m){if(B.mode==="firebase"&&S.admin)signinModal(email);else inviteModal(m)}}}
   if(e.target.id==="cform"&&DR){e.preventDefault();const tk=S.tasks.find(x=>x.id===DR.tid),txt=document.getElementById("c-body").value.trim();if(!txt)return;const pid=tk.project_id;
     await act(async()=>{await B.ins("comments",{project_id:pid,task_id:tk.id,author:S.me.email,author_name:myName(),body:txt});const ment=mentions(pid,txt);const others=[...new Set(ex(pid).comments.filter(c=>c.task_id===tk.id).map(c=>c.author))];
       if(ment.length)await notify(pid,ment,{kind:"mention",title:`${myName()} mentioned you`,body:`${tk.wbs} ${tk.name}: ${txt}`,link:{pid,task:tk.id}});
@@ -1391,6 +1445,41 @@ document.addEventListener("dragstart",e=>{const c=e.target.closest&&e.target.clo
 document.addEventListener("dragend",e=>{document.querySelectorAll(".dragging").forEach(x=>x.classList.remove("dragging"));document.querySelectorAll(".col.over").forEach(x=>x.classList.remove("over"))});
 document.addEventListener("dragover",e=>{const col=e.target.closest&&e.target.closest("[data-drop]");if(!col)return;e.preventDefault();document.querySelectorAll(".col.over").forEach(x=>x!==col&&x.classList.remove("over"));col.classList.add("over")});
 document.addEventListener("drop",e=>{const col=e.target.closest&&e.target.closest("[data-drop]");if(!col)return;e.preventDefault();col.classList.remove("over");const id=e.dataTransfer.getData("text/plain");if(id)moveTask(id,col.dataset.drop)});
+
+/* ================= sign-in setup (firebase) ================= */
+function normPhone(v){let d=String(v||"").replace(/[^\d+]/g,"");if(d.startsWith("+"))return/^\+\d{8,15}$/.test(d)?d:"";d=d.replace(/^0+/,"");if(d.length===10)return"+91"+d;if(d.length===12&&d.startsWith("91"))return"+"+d;return""}
+function tempPw(){const a="ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz",n="23456789",r=k=>{const b=new Uint32Array(1);crypto.getRandomValues(b);return b[0]%k};let s="";for(let i=0;i<4;i++)s+=a[r(a.length)];s+="-";for(let i=0;i<4;i++)s+=n[r(n.length)];return s}
+let SI={},SIat=0;
+function signinLabel(e){const x=SI[e];if(!x)return SIat?"No sign-in yet":"…";const p=[];if(x.pw)p.push(x.pw==="temp"?"Password (temporary)":"Password");if(x.phones.length)p.push("Mobile "+x.phones.map(v=>v.replace(/^\+91/,"")).join(", "));return p.join(" · ")||"No sign-in yet"}
+async function fillSignin(force){if(!S.admin||B.mode!=="firebase")return;if(!force&&Date.now()-SIat<15000){paintSignin();return}
+  try{SI=await B.signinStatus();SIat=Date.now()}catch(e){console.warn(e)}paintSignin()}
+function paintSignin(){document.querySelectorAll("[data-signin]").forEach(el=>{el.textContent=signinLabel(el.dataset.signin)})}
+function signinModal(email){const x=adminPeople().find(y=>y.email===email)||{email,name:"",phone:"",mem:[]};const nm=x.name||email.split("@")[0];
+  const mem=S.members.find(m=>m.email===email);const ph=normPhone(x.phone||(mem&&mem.phone)||"");const st=SI[email]||{pw:false,phones:[]};
+  modal(`<h2>Sign-in for ${h(nm)}</h2><div class="sub">${h(email)} · Current: <span data-signin="${h(email)}">${signinLabel(email)}</span></div>
+  <div class="panel" style="padding:12px 14px;margin-top:12px"><h3 style="margin:0 0 6px">Email + password <span class="sub">(free)</span></h3>
+   <div class="sub" style="margin-bottom:8px">${st.pw?"They already have a password. To reset a forgotten one: Firebase console → Authentication → Users → delete this email, then come back and create it again.":"Create their login with a temporary password. They'll choose their own the first time they sign in."}</div>
+   <form id="si-pw" class="row" style="gap:8px;flex-wrap:wrap"><input id="si-temp" class="inp" value="${tempPw()}" minlength="6" required style="flex:1;min-width:150px;font-family:var(--f-mono)" aria-label="Temporary password"><button class="btn pri" id="si-pw-go">${st.pw?"Create again":"Create login"}</button></form></div>
+  <div class="panel" style="padding:12px 14px;margin-top:10px"><h3 style="margin:0 0 6px">Mobile OTP <span class="sub">(first 10 SMS a day free, then about ₹6 each)</span></h3>
+   <div class="sub" style="margin-bottom:8px">Linked numbers can sign in with an SMS code instead of a password.${st.phones.length?" Linked now: "+st.phones.map(v=>`<b>${h(v)}</b> <button type="button" class="btn sm danger" data-unlink="${h(v)}">Unlink</button>`).join(" "):""}</div>
+   <form id="si-ph" class="row" style="gap:8px;flex-wrap:wrap"><input id="si-num" class="inp" type="tel" value="${h(ph?ph.replace(/^\+91/,""):"")}" placeholder="98200 11223" required style="flex:1;min-width:150px" aria-label="Mobile number"><button class="btn" id="si-ph-go">Link mobile</button></form></div>
+  <div id="si-out"></div>
+  <div class="row" style="margin-top:12px"><div class="sp"></div><button class="btn" data-act="close-modal">Close</button></div>`);
+  const out=document.getElementById("si-out");
+  const share=(lines)=>{const txt=`Hi ${nm},\n\nYou've been added to SiteLine${x.mem&&x.mem.length?" ("+x.mem.map(m=>{const p=P(m.project_id);return p?p.name:""}).filter(Boolean).join(", ")+")":""}.\n\n1. Open ${appLink()}\n${lines}\n\nOn your phone, choose "Add to Home screen" to use it like an app.`;
+    const wa=(ph||"").replace(/\D/g,"");
+    out.innerHTML=`<pre class="mail" id="si-msg" style="margin-top:12px">${h(txt)}</pre><div class="row"><button class="btn" id="si-cpy">Copy text</button><a class="btn pri" href="https://wa.me/${wa}?text=${encodeURIComponent(txt)}" target="_blank" rel="noopener">Send on WhatsApp</a><a class="btn" href="mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent("Your SiteLine sign-in")}&body=${encodeURIComponent(txt)}" target="_blank" rel="noopener">Email</a></div><div class="note">Send this privately. The temporary password works once; they'll set their own.</div>`;
+    document.getElementById("si-cpy").onclick=()=>copyText(txt,document.getElementById("si-msg"))};
+  document.getElementById("si-pw").onsubmit=async ev=>{ev.preventDefault();const b=document.getElementById("si-pw-go"),pw=document.getElementById("si-temp").value.trim();b.disabled=true;b.textContent="Creating…";
+    try{await B.createLogin(email,x.name,pw);await fillSignin(true);toast("Login created",email,"info");share(`2. Email: ${email}\n3. Temporary password: ${pw}\n4. Choose your own password when asked.`)}
+    catch(e){out.innerHTML=`<div class="note" style="color:var(--red);margin-top:10px">${h(e&&e.message||"Couldn't create the login.")}</div>`}finally{b.disabled=false;b.textContent="Create login"}};
+  document.getElementById("si-ph").onsubmit=async ev=>{ev.preventDefault();const v=normPhone(document.getElementById("si-num").value);const b=document.getElementById("si-ph-go");
+    if(!v){out.innerHTML=`<div class="note" style="color:var(--red);margin-top:10px">Enter a 10-digit mobile number.</div>`;return}b.disabled=true;
+    try{await B.linkPhone(v,email,x.name);await fillSignin(true);toast("Mobile linked",v,"info");share(`2. Tap "Mobile OTP" and enter ${v.replace(/^\+91/,"")}\n3. Type the 6-digit code you get by SMS.`)}
+    catch(e){out.innerHTML=`<div class="note" style="color:var(--red);margin-top:10px">${h(e&&e.message||"Couldn't link the number.")}</div>`}finally{b.disabled=false}};
+  document.querySelectorAll("[data-unlink]").forEach(bt=>bt.onclick=async()=>{bt.disabled=true;try{await B.unlinkPhone(bt.dataset.unlink);await fillSignin(true);signinModal(email)}catch(e){toastErr(e)}});
+  if(!SIat)fillSignin(true).then(()=>{if(document.getElementById("si-pw"))paintSignin()})}
+{const _rs=renderShell;renderShell=function(){_rs.apply(this,arguments);if(S.me&&UI.view==="admin"&&B&&B.mode==="firebase")fillSignin()}}
 
 /* ================= boot ================= */
 async function enterApp(){
@@ -1404,6 +1493,7 @@ async function enterApp(){
   if(B.mode==="live"&&CFG.vapidPublicKey&&"serviceWorker"in navigator&&"Notification"in window&&Notification.permission==="granted"){subscribePush().catch(()=>{})}}
 async function start(){
   S.me=await B.session();if(!S.me){renderLogin();return}
+  if(S.me.mustChange){renderLogin("setpw",S.me.email);return}
   if(B.mode!=="demo"&&!S.me.name){renderLogin("name",S.me.email);return}
   await enterApp()}
 (async function boot(){
@@ -1413,7 +1503,7 @@ async function start(){
   if(B.mode!=="demo"){B.onAuth(ev=>{if(ev==="SIGNED_OUT"&&S.me){S.me=null;renderLogin()}});if("serviceWorker"in navigator&&location.protocol==="https:")navigator.serviceWorker.register("sw.js").catch(()=>{})}
   if(B.mode==="firebase"&&B.isLink()){let em="";try{em=localStorage.getItem("siteline-signin-email")||""}catch(e){}if(em){try{await B.finishLink(em)}catch(e){renderLogin("link",em,"That sign-in link has expired or was already used. Ask for a new one.");return}}else{renderLogin("link","");return}}
   if(B.mode==="folder"){await folderBoot();document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S.me)refresh(true)});return}
-  try{await start()}catch(e){toastErr(e);renderLogin()}
+  try{await start()}catch(e){renderLogin("","",(e&&e.message)||"Sign-in didn't complete.")}
   document.addEventListener("visibilitychange",()=>{if(!document.hidden&&S.me)refresh(true)})})();
 </script>
 </body></html>
