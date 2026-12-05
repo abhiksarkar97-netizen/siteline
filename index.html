@@ -452,7 +452,7 @@ function FirebaseBackend(){
       if(t==="projects"&&!isAdm){const ok=new Set(pidsNow());rows=rows.filter(r=>ok.has(r.id))}
       if(o.order){const[k,asc]=o.order;rows.sort((a,b)=>(a[k]>b[k]?1:a[k]<b[k]?-1:0)*(asc===false?-1:1))}
       if(o.limit)rows=rows.slice(0,o.limit);return JSON.parse(JSON.stringify(rows))},
-    async ins(t,rows){if(t==="projects"&&!C.app_admins.has(me.email))throw new Error("Only Admins can create projects. The first Admin is added in the Firebase console (setup guide, Step 6); after that, add others on the Admin page.");rows=Array.isArray(rows)?rows:[rows];const ops=[];
+    async ins(t,rows){if(t==="projects"&&!C.app_admins.has(me.email)&&![...C.project_members.values()].some(m=>m.email===me.email&&m.role!=="vendor"))throw new Error("Vendors can't create projects. Ask your PM, Head – Projects or Admin.");rows=Array.isArray(rows)?rows:[rows];const ops=[];
       for(const r0 of rows){const[id,r]=prep(t,r0);
         if(t==="notifications"&&r.dedupe&&C.notifications.has(id))continue;
         ops.push(["set",fs.collection(col(t)).doc(id),r]);
@@ -502,12 +502,15 @@ function LocalCore(P){
   async function save(t){db=await P.save(db);fire(t)}
   const isAA=e=>db.app_admins.some(a=>a.email===e);
   const isMem=(p,e)=>isAA(e)||db.project_members.some(m=>m.project_id===p&&m.email===e);
-  const isPA=(p,e)=>isAA(e)||db.project_members.some(m=>m.project_id===p&&m.email===e&&(m.is_admin||m.role==="pm"||m.role==="head"));
+  const isPA=(p,e)=>isAA(e)||db.project_members.some(m=>m.project_id===p&&m.email===e&&(m.role==="pm"||m.role==="head"||(m.is_admin&&m.role!=="vendor")));
+  const isVen=(p,e)=>!isAA(e)&&db.project_members.some(m=>m.project_id===p&&m.email===e&&m.role==="vendor");
+  const VKEYS=["status","pct","as_date","ae_date","delay","note","updated_at","updated_by"];
   const isPH=(p,e)=>isAA(e)||db.project_members.some(m=>m.project_id===p&&m.email===e&&m.role==="head");
   function can(op,t,r){const e=me&&me.email;if(!e)return false;
     switch(t){
       case"app_admins":return op==="read"?(r.email===e||isAA(e)):op==="del"?(isAA(e)&&r.email!==e):isAA(e);
-      case"projects":return op==="read"?isMem(r.id,e):op==="ins"?(isAA(e)||!db.app_admins.length):op==="del"?isPH(r.id,e):isPA(r.id,e);
+      case"projects":return op==="read"?isMem(r.id,e):op==="ins"?(isAA(e)||!db.app_admins.length||db.project_members.some(m=>m.email===e&&m.role!=="vendor")):op==="del"?isPH(r.id,e):isPA(r.id,e);
+      case"tasks":return op==="read"?isMem(r.project_id,e):op==="upd"?(isMem(r.project_id,e)&&(!isVen(r.project_id,e)||r.assignee===e||(!r.assignee&&r.resp_role==="vendor"))):isPA(r.project_id,e);
       case"project_members":return op==="read"?isMem(r.project_id,e):isPA(r.project_id,e)&&(r.role!=="head"||isPH(r.project_id,e));
       case"comments":return op==="read"?isMem(r.project_id,e):op==="ins"?(isMem(r.project_id,e)&&r.author===e):op==="del"?(r.author===e||isPA(r.project_id,e)):r.author===e;
       case"media":return isMem(r.project_id,e);
@@ -541,7 +544,7 @@ function LocalCore(P){
       for(const r of out){db[t].push(r);
         if(t==="projects"){if(!db.app_admins.length)db.app_admins.push({email:me.email,created_at:now(),_u:Date.now()});db.project_members.push({id:uuid(),project_id:r.id,email:me.email,name:me.name||"",phone:"",company:"",role:r.creator_role||"head",is_admin:true,added_by:me.email,created_at:now(),_u:Date.now()})}}
       await save(t)},
-    async upd(t,id,patch){const r=db[t].find(x=>x.id===id);if(!r||!can("upd",t,r))deny(t);if(t==="project_members"&&!can("upd",t,{...r,...patch}))deny(t);Object.assign(r,patch,{_u:Date.now()});if(t==="tasks"||t==="escalations")r.updated_at=now();if(t==="tasks")r.updated_by=me.email;await save(t)},
+    async upd(t,id,patch){const r=db[t].find(x=>x.id===id);if(!r||!can("upd",t,r))deny(t);if(t==="tasks"&&isVen(r.project_id,me.email)&&Object.keys(patch).some(k=>!VKEYS.includes(k)))deny(t);if(t==="project_members"&&!can("upd",t,{...r,...patch}))deny(t);Object.assign(r,patch,{_u:Date.now()});if(t==="tasks"||t==="escalations")r.updated_at=now();if(t==="tasks")r.updated_by=me.email;await save(t)},
     async del(t,id){const r=db[t].find(x=>x.id===id);if(!r||!can("del",t,r))deny(t);db[t]=db[t].filter(x=>x!==r);tomb(t,r);
       if(t==="projects")for(const k of LTABLES)if(k!=="projects"&&k!=="app_admins"&&k!=="pins"){db[k].filter(x=>x.project_id===id).forEach(x=>tomb(k,x));db[k]=db[k].filter(x=>x.project_id!==id)}
       if(t==="tasks"){db.comments.filter(c=>c.task_id===id).forEach(x=>tomb("comments",x));db.comments=db.comments.filter(c=>c.task_id!==id)}
@@ -678,7 +681,10 @@ const tasksOf=pid=>S.tasks.filter(t=>t.project_id===pid).sort((a,b)=>wcmp(a.wbs,
 const membersOf=pid=>S.members.filter(m=>m.project_id===pid).sort((a,b)=>RK.indexOf(b.role)-RK.indexOf(a.role)||a.email.localeCompare(b.email));
 const meMember=pid=>S.members.find(m=>m.project_id===pid&&m.email===S.me.email);
 const myRole=pid=>(meMember(pid)||{}).role||(S.admin?"head":"vendor");
-const canPlan=pid=>{const m=meMember(pid);return S.admin||!!(m&&(m.is_admin||m.role==="pm"||m.role==="head"))};
+const canPlan=pid=>{const m=meMember(pid);return S.admin||!!(m&&(m.role==="pm"||m.role==="head"||(m.is_admin&&m.role!=="vendor")))};
+const isVendorOn=pid=>!S.admin&&myRole(pid)==="vendor";
+const canWork=t=>!isVendorOn(t.project_id)||t.assignee===S.me.email||(!t.assignee&&t.resp_role==="vendor");
+const createVia=()=>{if(S.admin)return"admin";const m=S.members.find(x=>x.email===S.me.email&&x.role!=="vendor");return m?m.project_id:""};
 const canHead=pid=>{const m=meMember(pid);return S.admin||!!(m&&m.role==="head")};
 const personName=(email,pid)=>{if(!email)return"";if(S.me&&email===S.me.email&&S.me.name)return S.me.name;const m=S.members.find(x=>x.email===email&&(!pid||x.project_id===pid)&&x.name)||S.members.find(x=>x.email===email&&x.name);return(m&&m.name)||email.split("@")[0]};
 const myName=()=>S.me.name||personName(S.me.email)||S.me.email;
@@ -784,7 +790,7 @@ function sideHTML(){
   <button class="pbtn ${UI.view==="mywork"?"on":""}" data-act="mywork"><span class="nm">My work</span>${mw?`<span class="cnt">${mw}</span>`:""}</button>
   ${S.admin?`<button class="pbtn ${UI.view==="admin"?"on":""}" data-act="admin"><span class="nm">Admin</span>${adminIssues()?`<span class="cnt">${adminIssues()}</span>`:""}</button>`:""}
   <h4>Projects</h4>${projs.map(p=>{const sc=sched(p.id);return`<button class="pbtn ${UI.view==="project"&&UI.pid===p.id?"on":""}" data-act="open-project" data-id="${p.id}"><i class="sdot ${health(sc)}"></i><span class="nm">${h(p.name)}</span><span class="num muted" style="font-size:11px">${sc.pct}%</span></button>`}).join("")||'<p class="sub" style="margin:4px 8px">No projects yet</p>'}
-  ${S.admin||!S.projects.length?`<button class="btn sm" data-act="new-project" style="margin:10px 8px 0">+ New project</button>`:""}`}
+  ${createVia()||(!S.projects.length&&B.mode!=="firebase")?`<button class="btn sm" data-act="new-project" style="margin:10px 8px 0">+ New project</button>`:""}`}
 function mobSel(){return`<div class="mobsel"><select id="mobproj" aria-label="Go to"><option value="home" ${UI.view==="home"?"selected":""}>Portfolio</option><option value="mywork" ${UI.view==="mywork"?"selected":""}>My work</option>${S.admin?`<option value="admin" ${UI.view==="admin"?"selected":""}>Admin</option>`:""}${S.projects.filter(p=>!p.archived).map(p=>`<option value="${p.id}" ${UI.view==="project"&&UI.pid===p.id?"selected":""}>${h(p.name)}</option>`).join("")}</select></div>`}
 /* ================= Admin page: every person, every project ================= */
 function adminPeople(){const m=new Map();
@@ -817,11 +823,12 @@ function viewAdmin(){const ppl=adminPeople(),q=(UI.aq||"").toLowerCase(),projs=S
       ${free.length?`<select data-addto="${h(x.email)}" class="search" style="width:auto;max-width:100%"><option value="">+ Add to project…</option>${free.map(p=>`<option value="${p.id}">${h(p.name)}</option>`).join("")}</select>`:""}</div></td>
      <td><div class="list" style="gap:6px">${B.mode==="folder"&&B.hasPin&&B.hasPin(x.email)&&!me?`<button class="btn sm" data-act="reset-pin" data-id="${h(x.email)}">Reset PIN</button>`:""}${!me?`<button class="btn sm danger" data-act="remove-person" data-id="${h(x.email)}">Remove everywhere</button>`:""}</div></td></tr>`}).join("")||`<tr><td colspan="5" class="muted">No one matches.</td></tr>`}</tbody></table></div>
   <h2 style="margin-top:22px">Projects</h2>
-  <div class="panel tscroll"><table class="t"><thead><tr><th>Project</th><th>Head</th><th>Team</th><th>Status</th><th></th></tr></thead><tbody>
+  <div class="panel tscroll"><table class="t"><thead><tr><th>Project</th><th>Created by</th><th>Head</th><th>Team</th><th>Status</th><th></th></tr></thead><tbody>
   ${projs.map(p=>{const sc=sched(p.id),heads=membersOf(p.id).filter(m=>m.role==="head");return`<tr><td><b>${h(p.name)}</b><div class="sub">${h([p.code,p.location].filter(Boolean).join(" · "))}</div></td>
+   <td>${h(p.created_name||personName(p.created_email,p.id)||p.created_email||"")}<div class="sub">${p.created_at?fd(d2n(String(p.created_at).slice(0,10))):""}</div></td>
    <td>${heads.map(m=>h(m.name||m.email)).join(", ")||'<span class="pill risk">No Head</span>'}</td><td class="num">${membersOf(p.id).length}</td>
    <td><span class="pill ${p.archived?"":health(sc)}">${p.archived?"Archived":healthLabel(sc)}</span></td>
-   <td><div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-act="open-project" data-id="${p.id}">Open</button><button class="btn sm" data-act="admin-edit-project" data-id="${p.id}">Settings</button><button class="btn sm danger" data-act="admin-del-project" data-id="${p.id}">Delete</button></div></td></tr>`}).join("")||'<tr><td colspan="5" class="muted">No projects yet.</td></tr>'}</tbody></table></div>`}
+   <td><div class="row" style="gap:6px;flex-wrap:nowrap"><button class="btn sm" data-act="open-project" data-id="${p.id}">Open</button><button class="btn sm" data-act="admin-edit-project" data-id="${p.id}">Settings</button><button class="btn sm danger" data-act="admin-del-project" data-id="${p.id}">Delete</button></div></td></tr>`}).join("")||'<tr><td colspan="6" class="muted">No projects yet.</td></tr>'}</tbody></table></div>`}
 async function adminAddPerson(f){const g=id=>f.querySelector("#"+id).value.trim();const email=g("aa-email").toLowerCase(),name=g("aa-name"),role=g("aa-role");
   const pids=[...f.querySelectorAll('input[name="aa-proj"]:checked')].map(x=>x.value),makeAdmin=role==="admin"||f.querySelector("#aa-admin").checked;
   if(!pids.length&&!makeAdmin){toast("Choose at least one project","Or tick Make Admin.","overdue");return}
@@ -843,7 +850,7 @@ function mainHTML(){if(UI.view==="admin"&&!S.admin)UI.view="home";return mobSel(
 function viewHome(){
   const rows=S.projects.filter(p=>!p.archived||UI.showArchived).map(p=>({p,sc:sched(p.id)}));
   const risk=rows.filter(r=>r.sc.slip>0).length,esc=rows.reduce((a,r)=>a+r.sc.openEsc,0),od=rows.reduce((a,r)=>a+r.sc.overdue,0);
-  const canNew=S.admin||!S.projects.length;
+  const canNew=!!createVia()||(!S.projects.length&&B.mode!=="firebase");
   return`<div class="row"><div><h1>Portfolio</h1><div class="sub">${plural(rows.length,"project")} you can see · today ${fd(todayN())}</div></div><div class="sp"></div>
    ${S.projects.some(p=>p.archived)?`<button class="btn sm" data-act="toggle-archived">${UI.showArchived?"Hide":"Show"} archived</button>`:""}
    ${canNew?`<button class="btn pri" data-act="new-project">+ New project</button>`:""}</div>
@@ -855,7 +862,7 @@ function viewHome(){
    <dl class="dl"><dt>Planned finish</dt><dd>${fd(sc.pEnd)}</dd><dt>Forecast finish</dt><dd style="color:${sc.slip>0?"var(--red)":"inherit"}">${fd(sc.fEnd)}${sc.slip>0?` (+${sc.slip}d)`:""}</dd>${sc.opening?`<dt>Store opening</dt><dd>${fd(sc.opening.fe)}</dd>`:""}<dt>Escalations open</dt><dd>${sc.openEsc}</dd></dl>
    <div class="row"><div class="avs">${mem.slice(0,6).map(m=>avatar(m.email,m.name,1)).join("")}</div><span class="sub">${mem.length} ${mem.length===1?"person":"people"}</span></div></div>`}).join("")}</div>
    <h2 style="margin-top:22px">Portfolio timeline</h2>${portfolioGantt(rows)}`
-  :`<div class="empty">${canNew?"No projects yet. Create one with <b>+ New project</b>.":"You haven't been added to a project yet. Ask your PM or Head – Projects to add <b>"+h(S.me.email)+"</b> to the project team."}</div>`}`}
+  :`<div class="empty">${canNew?"No projects yet. Create one with <b>+ New project</b>.":"You haven't been added to a project yet. Ask your Admin, PM or Head – Projects to add <b>"+h(S.me.email)+"</b> to the project team."}</div>`}`}
 function portfolioGantt(rows){const T=todayN();const s=Math.min(...rows.map(r=>r.sc.pStart),T)-7,e=Math.max(...rows.map(r=>Math.max(r.sc.fEnd,r.sc.pEnd)),T)+14,W=6;
   return`<div class="gwrap" style="max-height:none;min-height:0"><div class="g" style="--lw:260px"><div class="ghead"><div class="grow"><div class="lc" style="grid-template-columns:1fr 60px"><div>Project</div><div>%</div></div><div class="tl" style="width:${(e-s+1)*W}px">${monthCells(s,e,W)}</div></div></div>
   ${rows.map(({p,sc})=>`<div class="grow" style="height:36px"><div class="lc" style="grid-template-columns:1fr 60px" data-act="open-project" data-id="${p.id}"><div>${h(p.name)}</div><div class="num">${sc.pct}%</div></div><div class="tl" style="width:${(e-s+1)*W}px"><i class="base" style="left:${(sc.pStart-s)*W}px;width:${(sc.pEnd-sc.pStart+1)*W}px;top:27px"></i><div class="bar" style="top:10px;left:${(sc.pStart-s)*W}px;width:${(Math.min(sc.fEnd,sc.pEnd)-sc.pStart+1)*W}px"><i style="width:${sc.pct}%"></i></div>${sc.slip>0?`<i class="slip" style="top:10px;left:${(sc.pEnd+1-s)*W}px;width:${sc.slip*W}px"></i>`:""}</div></div>`).join("")}
@@ -941,7 +948,7 @@ function viewBoard(p,sc){
    <input class="search" id="gq" placeholder="Search tasks or people" value="${h(UI.q)}"><div class="sp"></div><span class="sub">Drag cards between columns, or open a card to change it.</span></div>
   <div class="board">${SK.map(k=>`<section class="col" data-drop="${k}" aria-label="${STATUS[k]}"><header><span class="pill ${k}">${STATUS[k]}</span><span class="n">${cols[k].length}</span></header><div class="cl">${(k==="done"?doneShown:cols[k]).map(card).join("")||'<div class="sub" style="padding:8px">No tasks</div>'}${k==="done"&&cols.done.length>12?`<button class="btn sm" data-act="all-done">${UI.showAllDone?"Show fewer":"Show all "+cols.done.length}</button>`:""}</div></section>`).join("")}</div>`}
 async function moveTask(tid,to){
-  const t=S.tasks.find(x=>x.id===tid);if(!t||statusOf(t)===to)return;const pid=t.project_id,T=n2d(todayN());const from=statusOf(t);
+  const t=S.tasks.find(x=>x.id===tid);if(!t||statusOf(t)===to)return;if(!canPlan(t.project_id)&&!canWork(t)){toast("This task isn't assigned to you","Ask your PM to assign it to you, or comment on it.","error");return}const pid=t.project_id,T=n2d(todayN());const from=statusOf(t);
   const patch={status:to};
   if(to==="done"){patch.pct=100;if(!t.ae_date)patch.ae_date=T;if(!t.as_date)patch.as_date=t.ps&&d2n(t.ps)<=todayN()?t.ps:T}
   if(to==="in_progress"){if(!t.as_date)patch.as_date=T;if(+t.pct>=100)patch.pct=90;patch.ae_date=null}
@@ -997,7 +1004,7 @@ function viewTeam(p){const mem=membersOf(p.id),cp=canPlan(p.id);
   <div class="panel tscroll"><table class="t"><thead><tr><th>Person</th><th>Role</th><th>Can edit plan & team</th><th>Phone</th><th>Company</th><th></th></tr></thead><tbody>
   ${mem.map(m=>`<tr><td><div class="row" style="gap:8px;flex-wrap:nowrap">${avatar(m.email,m.name,1)}<div style="min-width:0"><b>${h(m.name||m.email.split("@")[0])}</b>${S.admins.some(a=>a.email===m.email)?' <span class="pill in_progress">Admin</span>':""}<div class="sub">${h(m.email)}</div></div></div></td>
    <td>${cp&&(m.role!=="head"||canHead(p.id))?`<select data-mrole="${m.id}" aria-label="Role">${RK.filter(r=>r!=="head"||canHead(p.id)).map(r=>`<option value="${r}" ${m.role===r?"selected":""}>${ROLES[r]}</option>`).join("")}</select>`:h(ROLES[m.role])}</td>
-   <td>${cp?`<input type="checkbox" data-madmin="${m.id}" ${m.is_admin||m.role==="pm"||m.role==="head"?"checked":""} ${m.role==="pm"||m.role==="head"?"disabled title='PMs and Heads can always edit'":""} aria-label="Admin">`:(m.is_admin||m.role==="pm"||m.role==="head"?"Yes":"No")}</td>
+   <td>${cp?`<input type="checkbox" data-madmin="${m.id}" ${(m.is_admin&&m.role!=="vendor")||m.role==="pm"||m.role==="head"?"checked":""} ${m.role==="pm"||m.role==="head"?"disabled title='PMs and Heads can always edit'":m.role==="vendor"?"disabled title='Vendors update their own tasks only'":""} aria-label="Admin">`:(m.is_admin||m.role==="pm"||m.role==="head"?"Yes":"No")}</td>
    <td>${m.phone?`<a href="tel:${h(m.phone)}">${h(m.phone)}</a>`:""}</td><td>${h(m.company)}</td>
    <td><div class="row" style="gap:6px;flex-wrap:nowrap">${B.mode==="firebase"&&S.admin?`<button class="btn sm" data-act="signin" data-id="${h(m.email)}">Sign-in</button>`:`<button class="btn sm" data-act="invite" data-id="${m.id}">Invite</button>`}${B.mode==="folder"&&S.admin&&B.hasPin(m.email)&&m.email!==S.me.email?`<button class="btn sm" data-act="reset-pin" data-id="${h(m.email)}">Reset PIN</button>`:""}${cp&&m.email!==S.me.email&&(m.role!=="head"||canHead(p.id))?`<button class="btn sm danger" data-act="del-member" data-id="${m.id}">Remove</button>`:""}</div></td></tr>`).join("")}</tbody></table></div>
   ${cp?`<form id="memberForm" class="panel" style="padding:14px 16px;margin-top:14px"><h2>Add someone to this project</h2><div class="fgrid">
@@ -1018,22 +1025,23 @@ function drawerLive(t){const x=ex(t.project_id),media=x.media.filter(m=>m.task_i
   return`<section><h3>Photos & videos (${media.length})</h3>${media.length?`<div class="thumbs">${media.map(thumbHTML).join("")}</div>`:'<span class="sub">None yet.</span>'}<div><label class="btn sm" style="cursor:pointer">📷 Add photos / videos<input type="file" id="t-photo" accept="image/*,video/*" multiple hidden></label></div></section>
   <section><h3>Comments (${cm.length})</h3><div class="thread">${cm.map(c=>cmtHTML(c,t.project_id)).join("")||'<span class="sub">No comments yet.</span>'}</div>
   <form id="cform" class="row" style="align-items:flex-end"><textarea id="c-body" class="inp" style="flex:1;min-height:56px" placeholder="Write a comment. Type @ and a name to alert someone, e.g. @${h((membersOf(t.project_id).find(m=>m.email!==S.me.email)||{name:"Ravi"}).name.split(" ")[0]||"name")}" required></textarea><button class="btn pri">Post</button></form></section>`}
-function renderDrawer(){const t=S.tasks.find(x=>x.id===DR.tid),pid=t.project_id,p=P(pid),sc=sched(pid),r=sc.res[t.id],plan=canPlan(pid),isSum=!!sc.kids[t.wbs],dis=plan?"":"disabled",mem=membersOf(pid),st=statusOf(t);
+function renderDrawer(){const t=S.tasks.find(x=>x.id===DR.tid),pid=t.project_id,p=P(pid),sc=sched(pid),r=sc.res[t.id],plan=canPlan(pid),isSum=!!sc.kids[t.wbs],dis=plan?"":"disabled",mem=membersOf(pid),st=statusOf(t),ven=isVendorOn(pid),work=canWork(t),wd=work?"":"disabled";
   const d=document.getElementById("drawer");d.hidden=false;
   d.innerHTML=`<div class="dback" data-act="close-drawer"></div><aside class="drawer" role="dialog" aria-label="Task">
   <div class="row"><span class="sub">${h(p.name)}</span><div class="sp"></div><button class="btn sm" data-act="close-drawer">Close</button></div>
   <h2><span class="num muted">${h(t.wbs)}</span> ${h(t.name)}</h2>
   <div class="sub">Plan ${fd(r.ps)} → ${fd(r.pe)} · Forecast ${fd(r.fs)} → <b style="${r.slip>0?"color:var(--red)":""}">${fd(r.fe)}</b>${r.slip>0?` (+${r.slip}d)`:""}${r.overdue?' · <span class="pill late">Overdue</span>':""}</div>
   ${isSum?`<div class="note">This is a phase. Its dates and progress roll up from its tasks.</div>`:""}
+  ${!isSum&&!work?`<div class="note" style="color:var(--amber)">This task isn't assigned to you, so you can view it but not change it. You can still comment or escalate.</div>`:""}
   <form id="tf"><div class="fgrid">
-   ${isSum?"":`<label class="f">Status<select id="t-status">${SK.map(k=>`<option value="${k}" ${st===k?"selected":""}>${STATUS[k]}</option>`).join("")}</select></label>
-   <label class="f">Assigned to<select id="t-assignee"><option value="">Unassigned</option>${mem.map(m=>`<option value="${h(m.email)}" ${t.assignee===m.email?"selected":""}>${h((m.name||m.email)+" · "+ROLES[m.role])}</option>`).join("")}</select></label>
-   <label class="f full">% complete <span class="num" id="t-pctv">${t.pct||0}%</span><input id="t-pct" type="range" min="0" max="100" step="5" value="${t.pct||0}"></label>
-   <label class="f">Actual start<input id="t-as" type="date" value="${h(t.as_date||"")}"></label><label class="f">Actual finish<input id="t-ae" type="date" value="${h(t.ae_date||"")}"></label>
+   ${isSum?"":`<label class="f">Status<select id="t-status" ${wd}>${SK.map(k=>`<option value="${k}" ${st===k?"selected":""}>${STATUS[k]}</option>`).join("")}</select></label>
+   <label class="f">Assigned to<select id="t-assignee" ${ven?"disabled":""}><option value="">Unassigned</option>${mem.map(m=>`<option value="${h(m.email)}" ${t.assignee===m.email?"selected":""}>${h((m.name||m.email)+" · "+ROLES[m.role])}</option>`).join("")}</select></label>
+   <label class="f full">% complete <span class="num" id="t-pctv">${t.pct||0}%</span><input id="t-pct" type="range" min="0" max="100" step="5" value="${t.pct||0}" ${wd}></label>
+   <label class="f">Actual start<input id="t-as" type="date" value="${h(t.as_date||"")}" ${wd}></label><label class="f">Actual finish<input id="t-ae" type="date" value="${h(t.ae_date||"")}" ${wd}></label>
    <fieldset class="full panel" style="padding:10px 12px;border-color:var(--amber)"><legend style="font-size:12px;font-weight:700;color:var(--amber);padding:0 4px">Log a delay</legend><div class="fgrid">
-    <label class="f">Extra days needed<input id="t-dd" type="number" min="0" max="365" value="0"></label><label class="f">Reason<input id="t-dr" placeholder="e.g. material not delivered"></label></div>
+    <label class="f">Extra days needed<input id="t-dd" type="number" min="0" max="365" value="0" ${wd}></label><label class="f">Reason<input id="t-dr" placeholder="e.g. material not delivered" ${wd}></label></div>
     <div id="t-imp" class="impact ok" style="margin-top:8px">No delay entered.</div><div class="sub" style="margin-top:6px">Already logged on this task: ${t.delay||0} day(s). Everyone on the project is alerted when the finish date moves.</div></fieldset>`}
-   <details class="plan full" ${plan||isSum?"open":""}><summary>Plan details${plan?"":" (only PMs and Heads can change these)"}</summary><div class="fgrid">
+   <details class="plan full" ${plan||isSum?"open":""}><summary>Plan details${plan?"":" (only PMs, Heads and Admins can change these)"}</summary><div class="fgrid">
    <label class="f full">Task name<input id="t-name" required value="${h(t.name)}" ${dis}></label>
    <label class="f">WBS<input id="t-wbs" required value="${h(t.wbs)}" ${dis}></label>
    <label class="f">Responsible role<select id="t-role" ${dis}>${RK.map(k=>`<option value="${k}" ${t.resp_role===k?"selected":""}>${ROLES[k]}</option>`).join("")}</select></label>
@@ -1041,8 +1049,8 @@ function renderDrawer(){const t=S.tasks.find(x=>x.id===DR.tid),pid=t.project_id,
    <label class="f">Depends on (WBS)<input id="t-pred" value="${h((t.pred||[]).join(", "))}" ${dis} placeholder="e.g. 7.10, 5.3"></label>
    ${isSum?"":`<label class="f">Planned start<input id="t-ps" type="date" value="${h(t.ps||"")}" ${dis}></label><label class="f">Planned finish<input id="t-pe" type="date" value="${h(t.pe||"")}" ${dis}></label>`}
    </div></details>
-   <label class="f full">Notes<textarea id="t-note" ${isSum?dis:""}>${h(t.note||"")}</textarea></label></div>
-   <div class="row" style="margin-top:12px">${plan?`<button type="button" class="btn danger" id="t-del">Delete</button>`:""}<button type="button" class="btn warn" id="t-esc">⚠ Escalate</button><div class="sp"></div><button class="btn pri">Save changes</button></div></form>
+   <label class="f full">Notes<textarea id="t-note" ${isSum?dis:wd}>${h(t.note||"")}</textarea></label></div>
+   <div class="row" style="margin-top:12px">${plan?`<button type="button" class="btn danger" id="t-del">Delete</button>`:""}<button type="button" class="btn warn" id="t-esc">⚠ Escalate</button><div class="sp"></div>${work||plan?`<button class="btn pri">Save changes</button>`:""}</div></form>
   <div id="dr-live">${drawerLive(t)}</div></aside>`;
   const g=id=>document.getElementById(id);
   g("t-pct")&&g("t-pct").addEventListener("input",e=>g("t-pctv").textContent=e.target.value+"%");
@@ -1053,12 +1061,12 @@ function renderDrawer(){const t=S.tasks.find(x=>x.id===DR.tid),pid=t.project_id,
   g("tf").onsubmit=ev=>{ev.preventDefault();saveTask(t,isSum,plan)};
   hydrateThumbs()}
 async function saveTask(t,isSum,plan){
-  const g=id=>document.getElementById(id),pid=t.project_id;SC={};const before=sched(pid).fEnd,patch={};
+  const g=id=>document.getElementById(id),pid=t.project_id;if(!plan&&!canWork(t)){toast("Only the assigned person can update this task","","error");return}SC={};const before=sched(pid).fEnd,patch={};
   if(plan){const w=g("t-wbs").value.trim();if(S.tasks.some(x=>x.project_id===pid&&x.wbs===w&&x.id!==t.id)){toast("WBS "+w+" is already used","Pick a different number.","error");return}
     Object.assign(patch,{wbs:w,name:g("t-name").value.trim(),resp:g("t-resp").value.trim(),resp_role:g("t-role").value,pred:g("t-pred").value.split(",").map(x=>x.trim()).filter(Boolean)});
     if(!isSum){patch.ps=g("t-ps").value||t.ps;patch.pe=g("t-pe").value||t.pe;if(d2n(patch.pe)<d2n(patch.ps))patch.pe=patch.ps}}
   let dd=0,reason="";
-  if(!isSum){patch.as_date=g("t-as").value||null;patch.ae_date=g("t-ae").value||null;patch.pct=+g("t-pct").value;patch.assignee=g("t-assignee").value||null;
+  if(!isSum){patch.as_date=g("t-as").value||null;patch.ae_date=g("t-ae").value||null;patch.pct=+g("t-pct").value;if(!isVendorOn(pid))patch.assignee=g("t-assignee").value||null;
     let st=g("t-status").value;
     if(st==="done"){patch.pct=100;if(!patch.ae_date)patch.ae_date=n2d(todayN())}
     if(patch.ae_date&&patch.pct<100)patch.pct=100;
@@ -1120,7 +1128,7 @@ function projectModal(p){const isNew=!p;
   modal(`<h2>${isNew?"New project":"Project settings"}</h2><form id="pf"><div class="fgrid">
    <label class="f full">Project name<input id="f-name" required value="${h(p?p.name:"")}" placeholder="e.g. CK Store · Select Citywalk"></label>
    <label class="f">Store / project code<input id="f-code" value="${h(p?p.code:"")}"></label><label class="f">Location<input id="f-loc" value="${h(p?p.location:"")}"></label>
-   ${isNew?`<label class="f">Start date<input id="f-start" type="date" required value="${n2d(todayN())}"></label><label class="f">Your role on it<select id="f-role">${RK.map(r=>`<option value="${r}" ${r==="head"?"selected":""}>${ROLES[r]}</option>`).join("")}</select></label>
+   ${isNew?`<label class="f">Start date<input id="f-start" type="date" required value="${n2d(todayN())}"></label><label class="f">Your role on it<select id="f-role">${RK.filter(r=>r!=="vendor").map(r=>`<option value="${r}" ${r===(S.admin?"head":(myRole(createVia())==="accounts"?"accounts":myRole(createVia())))?"selected":""}>${ROLES[r]}</option>`).join("")}</select></label>
    <label class="f full">Schedule template<select id="f-tpl"><option value="1">Store fit-out (your PERT: 63 tasks, 118 days)</option><option value="0">Blank schedule</option></select></label>`:""}
    <label class="f">Keep photos & videos for<select id="f-ret">${[30,60,90].map(d=>`<option value="${d}" ${(p?p.retention_days:90)===d?"selected":""}>${d} days</option>`).join("")}</select></label>
    ${!isNew?`<label class="f">&nbsp;<span class="chk"><label><input type="checkbox" id="f-arch" ${p.archived?"checked":""}> Archived (hidden from portfolio)</label></span></label>`:""}</div>
@@ -1130,7 +1138,7 @@ function projectModal(p){const isNew=!p;
   if(g("f-del"))g("f-del").onclick=()=>confirmBox(`Delete <b>${h(p.name)}</b> with all its tasks, escalations, comments and files for everyone? This can't be undone.`,"Delete project",async()=>{await act(async()=>{const media=await B.q("media",{eq:{project_id:p.id}});await B.rmFiles(media.map(m=>m.path));await B.del("projects",p.id)},"Project deleted");UI.view="home";saveUI();renderShell()},true);
   g("pf").onsubmit=async ev=>{ev.preventDefault();const vals={};["f-name","f-code","f-loc","f-start","f-tpl","f-ret","f-role"].forEach(k=>{if(g(k))vals[k]=g(k).value.trim()});const arch=g("f-arch")?g("f-arch").checked:false;const v=k=>vals[k];closeModal();
     if(isNew){const id=uuid(),start=v("f-start"),tpl=v("f-tpl")==="1";
-      await act(async()=>{await B.ins("projects",{id,name:v("f-name"),code:v("f-code"),location:v("f-loc"),start_date:start,retention_days:+v("f-ret"),creator_role:v("f-role")});
+      await act(async()=>{await B.ins("projects",{id,name:v("f-name"),code:v("f-code"),location:v("f-loc"),start_date:start,retention_days:+v("f-ret"),creator_role:v("f-role"),created_name:myName(),via_pid:createVia()});
         const shift=d2n(start)-d2n(TPL_BASE);const rows=tpl?TPL.map(r=>({id:uuid(),project_id:id,wbs:r[0],name:r[1],resp:r[2],resp_role:r[3],pred:r[6]?r[6].split(","):[],ps:r[4]?n2d(d2n(r[4])+shift):null,pe:r[5]?n2d(d2n(r[5])+shift):null})):[{id:uuid(),project_id:id,wbs:"1",name:"Phase 1",resp_role:"pm"},{id:uuid(),project_id:id,wbs:"1.1",name:"First task",resp_role:"pm",ps:start,pe:n2d(d2n(start)+4)}];
         await B.ins("tasks",rows);await logAct(id,"created the project")},"Project created");
       UI.view="project";UI.pid=id;UI.tab="team";saveUI();await loadExtra(id);renderShell()}
@@ -1431,7 +1439,7 @@ document.addEventListener("submit",async e=>{
   if(e.target.id==="memberForm"){e.preventDefault();const g=id=>document.getElementById(id).value.trim();const pid=UI.pid,email=g("m-email").toLowerCase();
     if(membersOf(pid).some(m=>m.email===email)){toast(email+" is already on this project","","error");return}
     const asAdmin=g("m-role")==="admin";
-    const row={project_id:pid,email,name:g("m-name"),role:asAdmin?"head":g("m-role"),phone:g("m-phone"),company:g("m-company"),is_admin:asAdmin||document.getElementById("m-admin").checked};
+    const row={project_id:pid,email,name:g("m-name"),role:asAdmin?"head":g("m-role"),phone:g("m-phone"),company:g("m-company"),is_admin:asAdmin||(g("m-role")!=="vendor"&&document.getElementById("m-admin").checked)};
     const ok=await act(async()=>{if(asAdmin&&!S.admins.some(a=>a.email===email))await B.ins("app_admins",B.mode==="live"?{email}:{email,name:row.name});await B.ins("project_members",row);await logAct(pid,`added ${row.name} as ${ROLES[row.role]}`);
       await notify(pid,[email],{kind:"invite",title:`You've been added to ${P(pid).name}`,body:`${myName()} added you as ${ROLES[row.role]}. Sign in at ${appLink()} with ${email}.`,link:{pid}});return true},row.name+" added");
     if(ok){const m=S.members.find(x=>x.project_id===pid&&x.email===email);if(m){if(B.mode==="firebase"&&S.admin)signinModal(email);else inviteModal(m)}}}
